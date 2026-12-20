@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+# Check the age and exit status of a local backup status file.
+# Python maintenance rewrite of check_backup v1.0 by John E.P. Hynes (HyTronix, 2015).
+# Copyright (c) 2015 John E.P. Hynes (HyTronix); copyright (c) 2026 Stijn Jonker.
+# SPDX-License-Identifier: BSD-2-Clause
+# Usage: ./check_backup d2 h2 x2 f/var/backup/status/example
+# Age units are cumulative; critical multiplier defaults to 1. Help: --help.
+# Nagios exit codes: 0 OK, 1 WARNING, 2 CRITICAL, 3 UNKNOWN.
+"""Check a local backup status file: '<epoch seconds> <backup exit code>'.
+
+Compatible arguments: d<days> h<hours> m<minutes> s<seconds>
+x<critical multiplier> f<filename>. No shell evaluation or remote execution.
+"""
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import time
+
+OK, WARNING, CRITICAL, UNKNOWN = range(4)
+SCALES = {'d': 86400, 'h': 3600, 'm': 60, 's': 1}
+
+
+def parse_args(arguments):
+    values = {}
+    for argument in arguments:
+        key, value = argument[:1], argument[1:]
+        if key not in 'dhmsxf' or not key or not value:
+            raise ValueError('expected d<days> h<hours> m<minutes> s<seconds> x<multiplier> f<file>')
+        if key in values:
+            raise ValueError('duplicate argument: ' + key)
+        if key != 'f':
+            if not re.fullmatch(r'[0-9]{1,12}', value):
+                raise ValueError('invalid numeric argument: ' + key)
+            value = int(value)
+        values[key] = value
+    if 'f' not in values:
+        raise ValueError('status filename is required')
+    warning = sum(values.get(key, 0) * scale for key, scale in SCALES.items())
+    multiplier = values.get('x', 1)
+    if warning <= 0 or multiplier < 1:
+        raise ValueError('backup age must be positive and multiplier must be at least 1')
+    return Path(values['f']), warning, warning * multiplier
+
+
+def read_status(path):
+    # Reject known special files before opening, then check the opened object.
+    # O_NONBLOCK also avoids waiting on a FIFO substituted between the checks.
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError('status path is not a regular file')
+    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError('status path is not a regular file')
+        with os.fdopen(descriptor, 'rb', closefd=False) as source:
+            data = source.read(4097)
+    finally:
+        os.close(descriptor)
+    if len(data) > 4096:
+        raise ValueError('status file exceeds 4096 bytes')
+    match = re.fullmatch(rb'\s*([0-9]{1,12})\s+([0-9]{1,12})\s*', data)
+    if not match:
+        raise ValueError('status file must contain exactly a timestamp and an exit code')
+    return int(match[1]), int(match[2])
+
+
+def assess(timestamp, exit_code, warning, critical, now):
+    if timestamp > now:
+        return UNKNOWN, 'UNKNOWN: Backup timestamp is in the future'
+    age = now - timestamp
+    perf = f' | age={age}s;{warning};{critical};0'
+    if exit_code != 0:
+        return CRITICAL, f'CRITICAL: Backup exited with code {exit_code}; age {age}s' + perf
+    if age >= critical:
+        return CRITICAL, f'CRITICAL: Last successful backup is too old ({age}s)' + perf
+    if age >= warning:
+        return WARNING, f'WARNING: Last successful backup is too old ({age}s)' + perf
+    return OK, f'OK: Backup completed successfully; age {age}s, fresh for {warning - age}s' + perf
+
+
+def main(arguments=None):
+    arguments = sys.argv[1:] if arguments is None else arguments
+    if arguments == ['--help'] or arguments == ['-h']:
+        print(__doc__)
+        return OK
+    try:
+        path, warning, critical = parse_args(arguments)
+        timestamp, exit_code = read_status(path)
+        code, message = assess(timestamp, exit_code, warning, critical, int(time.time()))
+    except (OSError, ValueError) as error:
+        code, message = UNKNOWN, 'UNKNOWN: ' + str(error)
+    print(message)
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())
